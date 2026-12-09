@@ -5,10 +5,8 @@ const PROMO_CODE_REGEX = /^[A-Z0-9_-]+$/;
 
 /**
  * Enhanced Mock Data Access Layer
- * Implementation of atomic operations and multi-vector rate limiting.
  */
 const db = {
-  // Simulated promo store
   getPromo: async (code) => {
     const promos = {
       "SAVE10": { active: true, discount: 10, multiUse: false, minPurchase: 50 },
@@ -19,43 +17,49 @@ const db = {
 
   /**
    * Atomic Claim Pattern
-   * Prevents TOCTOU race conditions by combining the check and the use in one operation.
-   * In production, this uses 'UPDATE ... WHERE used = false' or Redis 'SETNX'.
+   * Returns a unique redemptionId on success to facilitate compensation/rollbacks.
    */
   atomicClaimPromo: async (userId, code, isMultiUse) => {
-    if (isMultiUse) return true;
+    if (isMultiUse) return { success: true, claimId: `multi-${Date.now()}` };
     
-    // Simulate DB constraint: UNIQUE(userId, code)
-    // This is the "Claim-and-Verify" pattern suggested in the audit.
-    const alreadyClaimed = false; // Mocking check
-    if (alreadyClaimed) return false;
+    // Simulate DB constraint: INSERT INTO redemptions ... ON CONFLICT DO NOTHING
+    const claimId = `claim_${Math.random().toString(36).substr(2, 9)}`;
+    const success = true; // Mocking successful atomic write
     
-    // Perform atomic insert/update here
-    return true; 
+    return success ? { success: true, claimId } : { success: false };
   },
 
   /**
    * Multi-Vector Rate Limiting
-   * Tracks attempts by User ID, IP Address, and Global Code Attempt frequency.
+   * Uses Promise.all to minimize latency when checking multiple vectors (User + IP).
    */
   isRateLimited: async (userId, ipAddress) => {
-    // In production, this queries a Redis sliding window bucket
-    // e.g., RATELIMIT:USER:{id}, RATELIMIT:IP:{ip}
-    return false;
+    const checks = [
+      // Mocking Redis sliding window checks
+      Promise.resolve(false), // User check
+      Promise.resolve(false)  // IP check
+    ];
+    const results = await Promise.all(checks);
+    return results.some(limited => limited === true);
   }
 };
 
 /**
- * Validates and atomically redeems a promo code with strict security controls.
+ * Validates and optionally redeems a promo code.
  * 
  * @param {string} code - The promotional code.
  * @param {string} userId - Unique identifier for the customer.
- * @param {Object} context - Metadata including cartTotal, ipAddress, etc.
- * @returns {Promise<{valid: boolean, reason: string|null, discount: number}>}
+ * @param {Object} context - Metadata: { cartTotal, ipAddress }.
+ * @param {Object} options - { commit: boolean } - If true, permanently burns the code.
+ * @returns {Promise<{valid: boolean, reason: string|null, discount: number, claimId: string|null}>}
  */
-async function validateAndRedeemPromo(code, userId, context) {
-  // Fail-closed default state
-  const invalidResponse = (reason) => ({ valid: false, reason, discount: 0 });
+async function validateAndRedeemPromo(code, userId, context, options = { commit: false }) {
+  const invalidResponse = (reason) => ({ 
+    valid: false, 
+    reason, 
+    discount: 0, 
+    claimId: null 
+  });
 
   try {
     // 1. Input Sanitization & Basic Validation
@@ -69,50 +73,46 @@ async function validateAndRedeemPromo(code, userId, context) {
       return invalidResponse("INVALID_FORMAT");
     }
 
-    // 2. Multi-Vector Rate Limiting (User + IP)
+    // 2. Multi-Vector Rate Limiting (Performance optimized with Promise.all)
     const limited = await db.isRateLimited(userId, context.ipAddress);
     if (limited) {
       return invalidResponse("RATE_LIMIT_EXCEEDED");
     }
 
-    // 3. Retrieval from secure store
+    // 3. Retrieval
     const promo = await db.getPromo(sanitizedCode);
     if (!promo || !promo.active) {
       return invalidResponse("CODE_NOT_FOUND");
     }
 
     // 4. Contextual Validation (Hardened)
-    // Ensures cartTotal is a valid non-negative number and meets minPurchase
     const cartTotal = Number(context?.cartTotal);
     const minPurchase = Number(promo.minPurchase || 0);
 
-    if (
-      context?.cartTotal === undefined || 
-      context?.cartTotal === null || 
-      isNaN(cartTotal) || 
-      cartTotal < 0 || 
-      cartTotal < minPurchase
-    ) {
+    if (isNaN(cartTotal) || cartTotal < 0 || cartTotal < minPurchase) {
       return invalidResponse("MINIMUM_PURCHASE_NOT_MET");
     }
 
-    // 5. Atomic Redemption (Prevents TOCTOU / Race Conditions)
-    // We combine the check for "already used" and the "mark as used" into one step.
-    const claimSuccessful = await db.atomicClaimPromo(userId, sanitizedCode, promo.multiUse);
-    if (!claimSuccessful) {
-      return invalidResponse("ALREADY_REDEEMED");
+    // 5. Conditional Atomic Redemption (Prevents Code Burning)
+    let claimId = null;
+    if (options.commit) {
+      const result = await db.atomicClaimPromo(userId, sanitizedCode, promo.multiUse);
+      if (!result.success) {
+        return invalidResponse("ALREADY_REDEEMED");
+      }
+      claimId = result.claimId;
     }
 
-    // Success condition
     return {
       valid: true,
       reason: null,
-      discount: promo.discount
+      discount: promo.discount,
+      claimId // Returned for compensation logic if checkout fails later
     };
 
   } catch (error) {
-    // Strict fail-closed: sanitize logs, return generic failure
-    console.error(`[DiscountServiceError] ${error.message}`);
+    // Non-PII Logging: Log internal trace but hide details from client
+    console.error(`[DiscountService] Operation failed. Type: ${error.name}`); 
     return invalidResponse("INTERNAL_SERVICE_ERROR");
   }
 }
