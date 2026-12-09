@@ -2,9 +2,7 @@
 
 /**
  * @file src/promoValidatorV2.js
- * @description Promo Code Validator & Atomic Redemption Engine.
- * Fixes: Lock scoping race conditions, Error leakage (CWE-209), Key injection, and Transactional safety.
- * @version 2.1.0
+ * @version 2.1.1
  */
 
 const PromoErrorCodes = Object.freeze({
@@ -26,7 +24,6 @@ const USER_ID_REGEX = /^[A-Z0-9_-]{1,64}$/i;
 
 /**
  * [SECTION B] Default In-Memory Adapters
- * WARNING: These are for development only. Production must use transactional adapters (Postgres/Redis).
  */
 
 const createInMemoryStorageAdapter = () => {
@@ -35,32 +32,53 @@ const createInMemoryStorageAdapter = () => {
   const usageCounts = new Map();
 
   return {
-    /** @note Operations here must be atomic in production implementations. */
     getPromoCode: async (code) => codes.get(code) || null,
-    incrementRedemption: async (code, scopeKey, max) => {
-      const key = `${code}:${scopeKey}`;
-      const current = usageCounts.get(key) || 0;
+    /**
+     * Atomic Redemption: Increments count and writes record in one operation.
+     */
+    redeemTransactionally: async (code, scopeKey, max, record) => {
+      const usageKey = `${code}:${scopeKey}`;
+      const current = usageCounts.get(usageKey) || 0;
+      
       if (current >= max) return false;
-      usageCounts.set(key, current + 1);
+      
+      // In a real DB, this happens inside a BEGIN/COMMIT block
+      usageCounts.set(usageKey, current + 1);
+      redemptions.set(`${code}:${scopeKey}`, record);
       return true;
     },
     getRedemptionRecord: async (code, scopeKey) => redemptions.has(`${code}:${scopeKey}`),
-    writeRedemptionRecord: async (record) => {
-      redemptions.set(`${record.code}:${record.scopeKey}`, record);
-    },
     _seed: (code, data) => codes.set(code, data),
   };
 };
 
 const createInMemoryCacheAdapter = () => {
   const store = new Map();
+  const timeouts = new Map();
+
   return {
     get: async (key) => store.get(key),
     set: async (key, val, ttlMs) => {
+      if (timeouts.has(key)) {
+        clearTimeout(timeouts.get(key));
+        timeouts.delete(key);
+      }
       store.set(key, val);
-      if (ttlMs) setTimeout(() => store.delete(key), ttlMs);
+      if (ttlMs) {
+        const timer = setTimeout(() => {
+          store.delete(key);
+          timeouts.delete(key);
+        }, ttlMs);
+        timeouts.set(key, timer);
+      }
     },
-    del: async (key) => store.delete(key),
+    del: async (key) => {
+      if (timeouts.has(key)) {
+        clearTimeout(timeouts.get(key));
+        timeouts.delete(key);
+      }
+      return store.delete(key);
+    },
   };
 };
 
@@ -101,25 +119,23 @@ const normalizeCode = (rawCode) => {
   return rawCode.normalize("NFKC").trim().toUpperCase();
 };
 
+const assertSafeAmount = (amount) => {
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 0) {
+    throw new Error(PromoErrorCodes.INVALID_INPUT);
+  }
+};
+
 const validateSchema = (input) => {
   if (!input || typeof input !== "object") throw new Error(PromoErrorCodes.INVALID_INPUT);
   if (!CODE_REGEX.test(normalizeCode(input.code))) throw new Error(PromoErrorCodes.INVALID_INPUT);
   if (input.userId && !USER_ID_REGEX.test(input.userId)) throw new Error(PromoErrorCodes.INVALID_INPUT);
-  if (typeof input.amountMinorUnits !== "number" || input.amountMinorUnits < 0) {
-    throw new Error(PromoErrorCodes.INVALID_INPUT);
-  }
+  assertSafeAmount(input.amountMinorUnits);
 };
 
 const calculateDiscount = (amount, bps) => {
   if (bps <= 0) return 0;
   const discount = (BigInt(amount) * BigInt(bps)) / 10000n;
   return Number(discount);
-};
-
-const assertSafeAmount = (amount) => {
-  if (!Number.isSafeInteger(amount) || amount < 0) {
-    throw new Error(PromoErrorCodes.INVALID_INPUT);
-  }
 };
 
 /**
@@ -130,8 +146,8 @@ const createPromoValidator = (deps) => {
   const { storage, cache, lock, logger, config } = deps;
   
   const required = {
-    storage: ["getPromoCode", "incrementRedemption", "getRedemptionRecord", "writeRedemptionRecord"],
-    cache: ["get", "set"],
+    storage: ["getPromoCode", "redeemTransactionally", "getRedemptionRecord"],
+    cache: ["get", "set", "del"],
     lock: ["withLock"],
     logger: ["audit"],
   };
@@ -200,56 +216,52 @@ const createPromoValidator = (deps) => {
 
     try {
       validateSchema({ code: normalized, ...context });
-      assertSafeAmount(context.amountMinorUnits);
 
       if (context.idempotencyKey) {
         const cachedResult = await cache.get(`idem:${context.idempotencyKey}`);
         if (cachedResult) return cachedResult;
       }
 
-      // Initial read to determine lock scoping (Critical for concurrency fix)
-      let promo = await cache.get(`promo:${normalized}`);
-      if (!promo) {
-        promo = await storage.getPromoCode(normalized);
-        if (!promo) throw new Error(PromoErrorCodes.PROMO_NOT_FOUND);
-      }
-
-      const scopeKey = promo.usageScope === "per-user" ? context.userId : "global";
-      const lockKey = `redeem:${normalized}:${scopeKey}`;
+      // 1. Acquire lock on the code itself to safely determine scope/rules
+      const lockKey = `redeem:lock:${normalized}`;
 
       return await lock.withLock(lockKey, settings.lockTtlMs, async () => {
-        // Authoritative read inside lock
+        // 2. Authoritative read inside lock
         const freshPromo = await storage.getPromoCode(normalized);
         if (!freshPromo) throw new Error(PromoErrorCodes.PROMO_NOT_FOUND);
 
         const error = evaluateRules(freshPromo, settings.now());
         if (error) throw new Error(error);
 
+        // 3. Derive scope key inside lock boundary
+        const scopeKey = freshPromo.usageScope === "per-user" ? context.userId : "global";
+
         const alreadyRedeemed = await storage.getRedemptionRecord(normalized, scopeKey);
         if (alreadyRedeemed) throw new Error(PromoErrorCodes.ALREADY_REDEEMED);
-
-        // This operation should ideally be part of a database transaction in production
-        const incremented = await storage.incrementRedemption(normalized, scopeKey, freshPromo.maxRedemptions);
-        if (!incremented) throw new Error(PromoErrorCodes.PROMO_REDEMPTION_LIMIT_REACHED);
 
         const discountAmount = calculateDiscount(context.amountMinorUnits, freshPromo.discountBps);
         const finalAmount = Math.max(settings.minChargeableAmount, context.amountMinorUnits - discountAmount);
 
-        const result = {
-          success: true,
-          discountAmount,
-          finalAmount,
-          code: normalized,
-        };
-
-        await storage.writeRedemptionRecord({
+        const redemptionRecord = {
           code: normalized,
           scopeKey,
           amount: context.amountMinorUnits,
           discount: discountAmount,
           timestamp: settings.now(),
           correlationId: context.correlationId,
-        });
+        };
+
+        // 4. Atomic Storage Mutation (Transaction)
+        const success = await storage.redeemTransactionally(
+          normalized, 
+          scopeKey, 
+          freshPromo.maxRedemptions, 
+          redemptionRecord
+        );
+
+        if (!success) throw new Error(PromoErrorCodes.PROMO_REDEMPTION_LIMIT_REACHED);
+
+        const result = { success: true, discountAmount, finalAmount, code: normalized };
 
         if (context.idempotencyKey) {
           await cache.set(`idem:${context.idempotencyKey}`, result, settings.idempotencyTtlMs);
@@ -268,22 +280,14 @@ const createPromoValidator = (deps) => {
     }
   };
 
-  return {
-    validatePromoCode,
-    redeemPromoCode,
-    calculateDiscount,
-  };
+  return { validatePromoCode, redeemPromoCode, calculateDiscount };
 };
 
 const defaultStorage = createInMemoryStorageAdapter();
-const defaultCache = createInMemoryCacheAdapter();
-const defaultLock = createInMemoryLockAdapter();
-const defaultLogger = createNoopLogger();
-
 const defaultInstance = createPromoValidator({
   storage: defaultStorage,
-  cache: defaultCache,
-  lock: defaultLock,
+  cache: createInMemoryCacheAdapter(),
+  lock: createInMemoryLockAdapter(),
   logger: defaultLogger,
   config: { environment: "memory" },
 });
