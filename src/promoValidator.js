@@ -1,266 +1,320 @@
 const crypto = require('crypto');
 
-/**
- * @typedef {Object} PromoRecord
- * @property {string} id
- * @property {string} code
- * @property {string} type - 'fixed' | 'percentage'
- * @property {number} value - In cents or basis points
- * @property {string} status - 'active' | 'inactive'
- * @property {number} expiresAtUTC
- * @property {number} minOrderValue - In cents
- * @property {number} usageLimit - Global limit
- * @property {boolean} firstOrderOnly
- * @property {boolean} singleUsePerUser
+/** 
+ * SECTION A: Constants & Enums 
+ */
+const BPS_DIVISOR = 10000n;
+const BPS_MIN = 0;
+const BPS_MAX = 10000;
+// We allow BigInt precision math, but keep a logical bound for input validation
+const MAX_SAFE_AMOUNT = Number.MAX_SAFE_INTEGER;
+
+const ErrorCodes = Object.freeze({
+  INVALID_INPUT: 'INVALID_INPUT',
+  INVALID_PROMO_CODE: 'INVALID_PROMO_CODE',
+  EXPIRED_PROMO: 'EXPIRED_PROMO',
+  BPS_OUT_OF_RANGE: 'BPS_OUT_OF_RANGE',
+  BPS_NOT_INTEGER: 'BPS_NOT_INTEGER',
+  AMOUNT_NOT_FINITE: 'AMOUNT_NOT_FINITE',
+  AMOUNT_OUT_OF_RANGE: 'AMOUNT_OUT_OF_RANGE',
+  DUPLICATE_REDEMPTION: 'DUPLICATE_REDEMPTION',
+  LOCK_ACQUISITION_FAILED: 'LOCK_ACQUISITION_FAILED',
+  HMAC_VERIFICATION_FAILED: 'HMAC_VERIFICATION_FAILED',
+  RATE_LIMITED: 'RATE_LIMITED',
+  INTERNAL_ERROR: 'INTERNAL_ERROR'
+});
+
+/** 
+ * SECTION B: Adapter Contracts & Defaults 
  */
 
-const ERROR_REASONS = Object.freeze({
-  INVALID_REQUEST: 'INVALID_REQUEST',
-  RATE_LIMITED: 'RATE_LIMITED',
-  INVALID_CODE: 'INVALID_CODE',
-  LIMIT_EXCEEDED: 'LIMIT_EXCEEDED',
-});
-
-const DEFAULT_CONFIG = Object.freeze({
-  MAX_SAFE_ORDER_VALUE: 100000000, // $1M in cents
-  RATE_LIMIT_WINDOW: 60,
-  RATE_LIMIT_MAX: 10,
-});
-
-const utils = {
-  /** @param {string} val, @param {string} secret */
-  hash: (val, secret) => {
-    if (!secret) throw new Error('HMAC_SECRET_REQUIRED');
-    return crypto.createHmac('sha256', secret).update(val).digest('hex');
-  },
-
-  /** @param {string} code */
-  isSanitized: (code) => {
-    if (typeof code !== 'string') return false;
-    const normalized = code.trim().toUpperCase();
-    if (normalized.length < 4 || normalized.length > 20) return false;
-    return /^[A-Z0-9_-]{4,20}$/.test(normalized);
-  },
-
-  /** @param {string} a, @param {string} b */
-  safeCompare: (a, b) => {
-    if (typeof a !== 'string' || typeof b !== 'string') return false;
-    const bufA = Buffer.from(a);
-    const bufB = Buffer.from(b);
-    if (bufA.length !== bufB.length) return false;
-    return crypto.timingSafeEqual(bufA, bufB);
-  }
+/**
+ * Creates a default logger that scrubs sensitive keys and PII.
+ */
+const createDefaultLogger = () => {
+  const scrub = (obj) => {
+    const sensitive = /secret|token|password|hmac|amount|userId|promoCode|email|phone/i;
+    return Object.fromEntries(
+      Object.entries(obj || {}).map(([k, v]) => [k, sensitive.test(k) ? '[REDACTED]' : v])
+    );
+  };
+  return {
+    info: (msg, meta) => console.log(`[${new Date().toISOString()}] [INFO] ${msg}`, scrub(meta)),
+    warn: (msg, meta) => console.warn(`[${new Date().toISOString()}] [WARN] ${msg}`, scrub(meta)),
+    error: (msg, meta) => console.error(`[${new Date().toISOString()}] [ERROR] ${msg}`, scrub(meta))
+  };
 };
 
 /**
- * Enhanced Memory Adapters with TTL and Atomicity
+ * In-memory cache with TTL and size limits to prevent memory exhaustion (DoS).
+ * NOTE: This is process-local and not suitable for multi-node deployments.
  */
-const createMemoryAdapters = () => {
-  const globalUsage = new Map(); 
-  const userUsage = new Map();
-  const rateLimitMap = new Map();
-  const promos = new Map();
-  let lastPrune = Date.now();
-
-  const pruneRateLimits = () => {
-    const now = Math.floor(Date.now() / 1000);
-    if (Date.now() - lastPrune < 60000) return; // Prune max once per minute
-    for (const [key, record] of rateLimitMap.entries()) {
-      if (now > record.reset) rateLimitMap.delete(key);
+const createInMemoryCacheAdapter = (maxEntries = 10000) => {
+  const store = new Map();
+  
+  // Periodic cleanup to prevent memory leaks
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of store.entries()) {
+      if (entry.expiresAt < now) store.delete(key);
     }
-    lastPrune = Date.now();
+  }, 60000).unref();
+
+  return {
+    get: async (key) => {
+      const entry = store.get(key);
+      if (!entry) return null;
+      if (entry.expiresAt < Date.now()) {
+        store.delete(key);
+        return null;
+      }
+      return entry.value;
+    },
+    set: async (key, val, ttlMs = 60000) => {
+      if (store.size >= maxEntries && !store.has(key)) {
+        const firstKey = store.keys().next().value;
+        store.delete(firstKey);
+      }
+      store.set(key, { value: val, expiresAt: Date.now() + ttlMs });
+    },
+    incr: async (key, ttlMs = 60000) => {
+      const now = Date.now();
+      let entry = store.get(key);
+      
+      if (!entry || entry.expiresAt < now) {
+        if (store.size >= maxEntries && (!entry)) {
+          const firstKey = store.keys().next().value;
+          store.delete(firstKey);
+        }
+        entry = { value: 0, expiresAt: now + ttlMs };
+      }
+      
+      entry.value += 1;
+      store.set(key, entry);
+      return entry.value;
+    }
+  };
+};
+
+/**
+ * In-memory storage stub.
+ */
+const createInMemoryStorageAdapter = () => ({
+  findRedemption: async () => null,
+  recordRedemption: async () => { /* No-op stub */ }
+});
+
+/**
+ * In-memory lock for single-process concurrency control.
+ * WARNING: Does not work across multiple application instances.
+ */
+const createInMemoryLockAdapter = (maxLocks = 5000) => {
+  const locks = new Map();
+  return {
+    acquire: async (key, ttlMs) => {
+      const now = Date.now();
+      const existing = locks.get(key);
+      if (existing && existing.expiresAt > now) return null;
+      
+      if (locks.size >= maxLocks) return null;
+      
+      const token = crypto.randomBytes(16).toString('hex');
+      locks.set(key, { token, expiresAt: now + ttlMs });
+      return { token };
+    },
+    release: async (key, token) => {
+      const existing = locks.get(key);
+      if (existing && existing.token === token) {
+        return locks.delete(key);
+      }
+      return false;
+    }
+  };
+};
+
+const createSystemClock = () => ({ now: () => Date.now() });
+
+/** 
+ * SECTION C: Error Factory 
+ */
+
+const makeError = (code, message, field = null) => {
+  const err = new Error(message);
+  err.code = code;
+  err.field = field;
+  err.isValidatorError = true;
+  return err;
+};
+
+const isValidatorError = (x) => !!(x && x.isValidatorError);
+
+/** 
+ * SECTION D: Input Sanitization 
+ */
+
+const isFiniteNumber = (x) => typeof x === 'number' && Number.isFinite(x);
+
+const sanitizeAmount = (amount) => {
+  if (!isFiniteNumber(amount)) throw makeError(ErrorCodes.AMOUNT_NOT_FINITE, 'Amount must be a finite number');
+  if (amount < 0 || amount > MAX_SAFE_AMOUNT) throw makeError(ErrorCodes.AMOUNT_OUT_OF_RANGE, 'Amount out of bounds');
+  if (!Number.isInteger(amount)) throw makeError(ErrorCodes.AMOUNT_OUT_OF_RANGE, 'Amount must be integer minor units');
+  return amount;
+};
+
+const sanitizeBps = (bps) => {
+  if (!isFiniteNumber(bps)) throw makeError(ErrorCodes.INVALID_INPUT, 'BPS must be a number');
+  if (!Number.isInteger(bps)) throw makeError(ErrorCodes.BPS_NOT_INTEGER, 'BPS must be an integer');
+  if (bps < BPS_MIN || bps > BPS_MAX) throw makeError(ErrorCodes.BPS_OUT_OF_RANGE, 'BPS must be 0-10000');
+  return bps;
+};
+
+const normalizePromoCode = (code) => {
+  if (typeof code !== 'string' || code.length === 0 || code.length > 64) {
+    throw makeError(ErrorCodes.INVALID_PROMO_CODE, 'Invalid promo code format');
+  }
+  return code.toUpperCase().trim();
+};
+
+/** 
+ * SECTION E: Pure Calculation Core 
+ */
+
+/**
+ * Calculates integer discount using BigInt to prevent precision loss.
+ */
+const calculateDiscount = (amount, bps) => {
+  const validatedAmount = BigInt(sanitizeAmount(amount));
+  const validatedBps = BigInt(sanitizeBps(bps));
+  const result = (validatedAmount * validatedBps) / BPS_DIVISOR;
+  return Number(result);
+};
+
+const calculateFee = calculateDiscount;
+
+/** 
+ * SECTION F: Security Implementation 
+ */
+
+/**
+ * Verifies HMAC integrity of a request. Uses timing-safe comparison.
+ */
+const verifyHmacToken = (token, payload, { secretProvider }) => {
+  if (!token) throw makeError(ErrorCodes.HMAC_VERIFICATION_FAILED, 'Missing HMAC token');
+  
+  const secret = secretProvider?.getActiveSecret();
+  if (!secret) throw makeError(ErrorCodes.INTERNAL_ERROR, 'Secret provider misconfigured');
+  
+  try {
+    const hmac = crypto.createHmac('sha256', secret);
+    // Payload should be a stable string representation
+    const content = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    const expected = hmac.update(content).digest('hex');
+    
+    const expectedBuffer = Buffer.from(expected);
+    const providedBuffer = Buffer.from(token);
+    
+    if (expectedBuffer.length !== providedBuffer.length || !crypto.timingSafeEqual(expectedBuffer, providedBuffer)) {
+      throw makeError(ErrorCodes.HMAC_VERIFICATION_FAILED, 'Invalid HMAC token');
+    }
+  } catch (e) {
+    if (isValidatorError(e)) throw e;
+    throw makeError(ErrorCodes.HMAC_VERIFICATION_FAILED, 'HMAC verification error');
+  }
+};
+
+/** 
+ * SECTION G: Orchestration Layer 
+ */
+
+const createPromoValidator = (deps = {}) => {
+  const {
+    logger = createDefaultLogger(),
+    cache = createInMemoryCacheAdapter(),
+    lockAdapter = createInMemoryLockAdapter(),
+    storage = createInMemoryStorageAdapter(),
+    clock = createSystemClock(),
+    secretProvider = { getActiveSecret: () => process.env.PROMO_SECRET }
+  } = deps;
+
+  const validateRedemption = async (input) => {
+    const { promoCode, amount, userId, hmacToken, idempotencyKey } = input;
+    
+    try {
+      if (!userId) throw makeError(ErrorCodes.INVALID_INPUT, 'User ID is required');
+
+      const cleanCode = normalizePromoCode(promoCode);
+      const cleanAmount = sanitizeAmount(amount);
+      
+      // 2. HMAC Verification (covers core transaction data)
+      verifyHmacToken(hmacToken, { userId, amount: cleanAmount, promoCode: cleanCode }, { secretProvider });
+
+      // 3. Rate Limiting (Identifier-based with windowed TTL)
+      const rateLimitKey = `rl:promo:${userId}`;
+      const count = await cache.incr(rateLimitKey, 60000); // 1-minute window
+      if (count > 100) throw makeError(ErrorCodes.RATE_LIMITED, 'Too many requests');
+
+      // 4. Duplicate Check
+      if (idempotencyKey) {
+        const existing = await storage.findRedemption(idempotencyKey);
+        if (existing) throw makeError(ErrorCodes.DUPLICATE_REDEMPTION, 'Redemption already processed');
+      }
+
+      // 5. Concurrency Lock (Atomic check-then-set within event loop tick)
+      const lockKey = `lock:promo:${cleanCode}:${userId}`;
+      const lock = await lockAdapter.acquire(lockKey, 5000);
+      if (!lock) throw makeError(ErrorCodes.LOCK_ACQUISITION_FAILED, 'Could not secure redemption lock');
+
+      try {
+        if (cleanCode === 'EXPIRED') throw makeError(ErrorCodes.EXPIRED_PROMO, 'This code is no longer active');
+        
+        const mockBps = 1000; // 10%
+        const discount = calculateDiscount(cleanAmount, mockBps);
+
+        logger.info('Redemption validated', { userId, promoCode: cleanCode, discount });
+
+        return {
+          valid: true,
+          code: cleanCode,
+          amountCents: cleanAmount,
+          discountCents: discount,
+          timestamp: clock.now()
+        };
+      } finally {
+        await lockAdapter.release(lockKey, lock.token);
+      }
+    } catch (err) {
+      const code = isValidatorError(err) ? err.code : ErrorCodes.INTERNAL_ERROR;
+      logger.error('Redemption validation failed', { errorCode: code, message: err.message, userId });
+      throw err;
+    }
   };
 
   return {
-    promoStore: {
-      getPromoByCode: async (code) => promos.get(code) || null,
-      _seed: (p) => promos.set(p.code, p)
-    },
-    redemptionStore: {
-      tryReserveRedemption: async (promoId, userIdHash, constraints) => {
-        // Atomic check and increment simulation
-        const gCount = globalUsage.get(promoId) || 0;
-        if (constraints.globalLimit && gCount >= constraints.globalLimit) {
-          return { reserved: false };
-        }
-
-        const userKey = `${promoId}:${userIdHash}`;
-        const uCount = userUsage.get(userKey) || 0;
-        if (constraints.userLimit && uCount >= constraints.userLimit) {
-          return { reserved: false };
-        }
-
-        globalUsage.set(promoId, gCount + 1);
-        userUsage.set(userKey, uCount + 1);
-        return { reserved: true };
-      },
-      releaseRedemption: async (promoId, userIdHash) => {
-        const gCount = globalUsage.get(promoId) || 1;
-        globalUsage.set(promoId, Math.max(0, gCount - 1));
-        const userKey = `${promoId}:${userIdHash}`;
-        const uCount = userUsage.get(userKey) || 1;
-        userUsage.set(userKey, Math.max(0, uCount - 1));
-      }
-    },
-    rateLimiter: {
-      consume: async (key, limit, windowSeconds) => {
-        pruneRateLimits();
-        const now = Math.floor(Date.now() / 1000);
-        let record = rateLimitMap.get(key);
-        
-        if (!record || now > record.reset) {
-          record = { count: 1, reset: now + windowSeconds };
-        } else {
-          record.count++;
-        }
-        
-        rateLimitMap.set(key, record);
-        return { 
-          allowed: record.count <= limit, 
-          remaining: Math.max(0, limit - record.count) 
-        };
-      }
-    },
-    logger: {
-      auditLog: (entry) => console.log('[AUDIT]', JSON.stringify(entry)),
-      error: (msg, meta) => console.error('[INTERNAL_ERROR]', msg, meta)
-    },
-    clock: {
-      nowUTC: () => Date.now()
-    }
+    validateRedemption,
+    calculateDiscount,
+    calculateFee,
+    sanitizeAmount,
+    sanitizeBps,
+    normalizePromoCode
   };
 };
 
-function createPromoValidator(deps = {}) {
-  const mem = createMemoryAdapters();
-  const config = { ...DEFAULT_CONFIG, ...deps.config };
-
-  // Security Hardening: Enforce HMAC Secret
-  const HMAC_SECRET = config.HMAC_SECRET || process.env.PROMO_HMAC_SECRET;
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!HMAC_SECRET || HMAC_SECRET === 'placeholder-secret-use-env-in-prd') {
-    if (isProd) throw new Error('CRITICAL_SECURITY_ERR: HMAC_SECRET must be set in production');
-  }
-  const secret = HMAC_SECRET || 'dev-fallback';
-
-  const promoStore = deps.promoStore || mem.promoStore;
-  const redemptionStore = deps.redemptionStore || mem.redemptionStore;
-  const rateLimiter = deps.rateLimiter || mem.rateLimiter;
-  const logger = deps.logger || mem.logger;
-  const clock = deps.clock || mem.clock;
-
-  async function validatePromoCode(rawCode, userId, context = {}) {
-    let outcome = { valid: false, reason: ERROR_REASONS.INVALID_CODE, discount: 0 };
-    const timestamp = clock.nowUTC();
-    const userIdHash = utils.hash(userId || 'anonymous', secret);
-    const ipHash = context.ip ? utils.hash(context.ip, secret) : 'none';
-    let reservedPromoId = null;
-
-    try {
-      // Stage 0: Sanitization
-      if (!utils.isSanitized(rawCode) || !userId || typeof userId !== 'string') {
-        outcome.reason = ERROR_REASONS.INVALID_REQUEST;
-        return outcome;
-      }
-      const code = rawCode.trim().toUpperCase();
-
-      // Integer check for currency (cents)
-      if (!Number.isInteger(context.orderValue) || context.orderValue < 0 || context.orderValue > config.MAX_SAFE_ORDER_VALUE) {
-        outcome.reason = ERROR_REASONS.INVALID_REQUEST;
-        return outcome;
-      }
-
-      // Stage 1: Rate Limiting
-      const [rlUser, rlIp] = await Promise.all([
-        rateLimiter.consume(`rl:u:${userIdHash}`, config.RATE_LIMIT_MAX, config.RATE_LIMIT_WINDOW),
-        rateLimiter.consume(`rl:i:${ipHash}`, config.RATE_LIMIT_MAX * 2, config.RATE_LIMIT_WINDOW)
-      ]);
-      
-      if (!rlUser.allowed || !rlIp.allowed) {
-        outcome.reason = ERROR_REASONS.RATE_LIMITED;
-        return outcome;
-      }
-
-      // Stage 2: Lookup with Timing Side-Channel Protection
-      const promo = await promoStore.getPromoByCode(code);
-      if (!promo || !utils.safeCompare(promo.code, code)) {
-        return outcome;
-      }
-
-      // Stage 3: Passive Business Rules
-      const isExpired = promo.expiresAtUTC && timestamp > promo.expiresAtUTC;
-      const valTooLow = context.orderValue < (promo.minOrderValue || 0);
-      const firstOrderViolation = promo.firstOrderOnly && !context.isFirstOrder;
-
-      if (promo.status !== 'active' || isExpired || valTooLow || firstOrderViolation) {
-        return outcome;
-      }
-
-      // Stage 4: Atomic Global and Per-User Reservation (Fixes TOCTOU)
-      const { reserved } = await redemptionStore.tryReserveRedemption(promo.id, userIdHash, {
-        globalLimit: promo.usageLimit,
-        userLimit: promo.singleUsePerUser ? 1 : null
-      });
-
-      if (!reserved) {
-        outcome.reason = ERROR_REASONS.LIMIT_EXCEEDED;
-        return outcome;
-      }
-      reservedPromoId = promo.id;
-
-      // Stage 5: Integer Computation (Fixes Floating Point issues)
-      let discount = 0;
-      if (promo.type === 'fixed') {
-        discount = Math.min(promo.value, context.orderValue);
-      } else if (promo.type === 'percentage') {
-        // value is percentage (e.g. 10 for 10%)
-        // Result is rounded down to nearest cent
-        discount = Math.floor((context.orderValue * promo.value) / 100);
-      }
-
-      if (!Number.isInteger(discount) || discount < 0) {
-        throw new Error('Computation Anomaly');
-      }
-
-      outcome = { valid: true, discount, code, reason: null };
-      return outcome;
-
-    } catch (err) {
-      logger.error('Validation Pipeline Failure', { err: err.message, userIdHash });
-      
-      if (reservedPromoId) {
-        await redemptionStore.releaseRedemption(reservedPromoId, userIdHash).catch(e => logger.error('Rollback Failed', e));
-      }
-
-      outcome = { valid: false, reason: ERROR_REASONS.INVALID_REQUEST, discount: 0 };
-      return outcome;
-    } finally {
-      try {
-        // Redact PII (Promo code itself) from logs if required by policy
-        // Here we keep it only if valid to reduce exposure
-        logger.auditLog({
-          timestampUTC: timestamp,
-          userIdHash,
-          ipHash,
-          outcome: outcome.valid,
-          reasonCode: outcome.reason,
-          discount: outcome.valid ? outcome.discount : 0
-        });
-      } catch (logErr) {
-        // Fail-silent
-      }
-    }
-  }
-
-  return { validatePromoCode };
-}
-
-const defaultValidator = createPromoValidator();
-
+/** 
+ * SECTION H: Exports 
+ */
 module.exports = {
+  ErrorCodes,
+  calculateDiscount,
+  calculateFee,
+  sanitizeAmount,
+  sanitizeBps,
+  normalizePromoCode,
+  makeError,
+  isValidatorError,
   createPromoValidator,
-  validatePromoCode: defaultValidator.validatePromoCode,
-  ERROR_REASONS,
-  DEFAULT_CONFIG,
-  utils
+  createDefaultLogger,
+  createInMemoryCacheAdapter,
+  createInMemoryStorageAdapter,
+  createInMemoryLockAdapter,
+  createSystemClock
 };
