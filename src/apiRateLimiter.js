@@ -95,7 +95,6 @@ function defaultIpExtractor(req, trustProxy, proxyAllowlist) {
         if (typeof trustProxy === 'function') {
           ip = trustProxy(remoteAddress, parts);
         } else if (Array.isArray(proxyAllowlist) && proxyAllowlist.length > 0) {
-          // If a proxy allowlist is defined, scan from right to left to find the first untrusted proxy / client IP
           let candidate = parts[parts.length - 1];
           for (let i = parts.length - 1; i >= 0; i--) {
             if (!proxyAllowlist.includes(parts[i])) {
@@ -105,12 +104,8 @@ function defaultIpExtractor(req, trustProxy, proxyAllowlist) {
           }
           ip = candidate;
         } else if (trustProxy === true) {
-          // Standard safe default for trustProxy: true in many Express setups if no strict allowlist is given
-          // Take the immediate client IP (rightmost or leftmost depending on standard conventions, standard secure Express takes first entry from right that is trusted, or fallback to remoteAddress)
-          // To prevent IP spoofing entirely when trustProxy is boolean true without allowlist, fall back to remoteAddress or trust the leftmost if behind a known single-hop gateway, but safest is right-most or standard trust hop parsing. Here we take parts[parts.length - 1] or socket remote address if single hop.
           ip = parts[parts.length - 1];
         } else if (typeof trustProxy === 'number') {
-          // Number of trusted hops from the right
           const index = parts.length - trustProxy;
           ip = parts[Math.max(0, index)];
         }
@@ -161,7 +156,6 @@ function timeoutPromise(ms) {
     const timer = setTimeout(() => {
       reject(new RateLimiterError('Store operation timed out', 'STORE_TIMEOUT'));
     }, ms);
-    // Unref so it doesn't block process exit
     if (timer.unref) timer.unref();
   });
 }
@@ -184,7 +178,6 @@ class MemoryStore {
   constructor() {
     /** @type {Map<string, number[]>} */
     this.storage = new Map();
-    // Periodic cleanup of expired entries to prevent memory leaks
     this.cleanupInterval = setInterval(() => this._sweep(), 60000);
     if (this.cleanupInterval.unref) this.cleanupInterval.unref();
   }
@@ -203,7 +196,6 @@ class MemoryStore {
     }
 
     const windowStart = nowMs - windowMs;
-    // Lazy prune expired timestamps
     const validTimestamps = [];
     for (let i = 0; i < timestamps.length; i++) {
       if (timestamps[i] > windowStart) {
@@ -231,7 +223,6 @@ class MemoryStore {
   _sweep() {
     const now = Date.now();
     for (const [key, timestamps] of this.storage.entries()) {
-      // Sweep keys where all timestamps are older than their active windows or idle > 5 minutes
       const maxWindowMs = 300000;
       const cutoff = now - maxWindowMs;
       
@@ -290,18 +281,18 @@ class RedisStore {
   async increment(key, nowMs, windowMs) {
     if (!this.client) throw new RateLimiterError('Redis client not initialized', 'REDIS_UNAVAILABLE');
     const windowStart = nowMs - windowMs;
-    // Use cryptographically secure random bytes to eliminate collision risks under high throughput
     const uniqueMember = `${nowMs}-${crypto.randomBytes(6).toString('hex')}`;
 
     const multi = this.client.multi();
+    // Prune out-of-window elements using strict score boundary (0 to windowStart)
     multi.zremrangebyscore(key, 0, windowStart);
     multi.zadd(key, nowMs, uniqueMember);
-    // Explicitly scope cardinality check to the active window using zcount instead of zcard
-    multi.zcount(key, windowStart + 1, '+inf');
+    // Use zcard to evaluate total items remaining in the active sorted set after pruning
+    multi.zcard(key);
     multi.pexpire(key, windowMs);
 
     const results = await multi.exec();
-    // results structure: [[err, countRem], [err, countAdd], [err, countInWindow], [err, expire]]
+    // results structure: [[err, countRem], [err, countAdd], [err, activeCount], [err, expire]]
     const count = results && results[2] && results[2][1] !== null ? results[2][1] : 1;
 
     return {
@@ -505,23 +496,23 @@ function createRateLimiter(options = {}) {
           } catch {}
         }
 
-        if (!res.headersSent) {
-          try {
-            res.setHeader('Retry-After', maxRetryAfter);
-            res.status(429).json({
-              error: 'rate_limited',
-              retryAfter: maxRetryAfter
-            });
-            return;
-          } catch (jsonErr) {
-            // Safely propagate or pass to next if response closed or headers already sent
-            if (!res.headersSent) {
-              return next(jsonErr);
-            }
-            return;
-          }
+        if (res.headersSent) {
+          return;
         }
-        return;
+
+        try {
+          res.setHeader('Retry-After', maxRetryAfter);
+          res.status(429).json({
+            error: 'rate_limited',
+            retryAfter: maxRetryAfter
+          });
+          return;
+        } catch (jsonErr) {
+          if (!res.headersSent) {
+            return next(jsonErr);
+          }
+          return;
+        }
       }
 
       return next();
