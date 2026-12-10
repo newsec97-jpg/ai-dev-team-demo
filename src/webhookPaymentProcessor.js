@@ -115,7 +115,11 @@ const parseAndValidatePayload = (rawBody, allowedTypes) => {
   if (isInvalidId(eventId)) throw new PayloadError('invalid_event_id');
   if (isInvalidId(orderId)) throw new PayloadError('invalid_order_id');
   if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0 || !Number.isSafeInteger(amount)) throw new PayloadError('invalid_amount');
-  if (currency && !REGEX_CURRENCY.test(currency)) throw new PayloadError('invalid_currency');
+  if (currency !== undefined && currency !== null) {
+    if (typeof currency !== 'string' || !REGEX_CURRENCY.test(currency)) {
+      throw new PayloadError('invalid_currency');
+    }
+  }
   if (userId && isInvalidId(userId)) throw new PayloadError('invalid_user_id');
   if (!allowedTypes.includes(type)) throw new PayloadError('unsupported_event_type');
 
@@ -193,12 +197,17 @@ async function processWebhook(rawBody, headers, storageAdapter, config = {}) {
     try {
       await withTimeout(storageAdapter.updateOrderToPaid(orderId, { eventId, type }), claimTimeoutMs);
       if (userId) {
-        await withTimeout(storageAdapter.creditWallet(userId, amount, currency || 'USD', eventId), claimTimeoutMs);
+        const targetCurrency = (currency && currency.trim() !== '') ? currency : 'USD';
+        await withTimeout(storageAdapter.creditWallet(userId, amount, targetCurrency, eventId), claimTimeoutMs);
       }
     } catch (bizErr) {
       logger.error('business_logic_failed', { eventId, orderId, error: bizErr.message });
-      // Best-effort release
-      await storageAdapter.markEventFailed(eventId).catch(e => logger.error('mark_failed_cleanup_error', { eventId }));
+      // Best-effort release - properly awaited with error isolation
+      try {
+        await storageAdapter.markEventFailed(eventId);
+      } catch (cleanupErr) {
+        logger.error('mark_failed_cleanup_error', { eventId, error: cleanupErr.message });
+      }
       throw new StorageError('execution_failed');
     }
 
