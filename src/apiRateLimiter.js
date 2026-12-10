@@ -287,7 +287,7 @@ class RedisStore {
     // Prune out-of-window elements using strict score boundary (0 to windowStart)
     multi.zremrangebyscore(key, 0, windowStart);
     multi.zadd(key, nowMs, uniqueMember);
-    // Use zcard to evaluate total items remaining in the active sorted set after pruning
+    // Use zcard to evaluate total items remaining in active sorted set after pruning
     multi.zcard(key);
     multi.pexpire(key, windowMs);
 
@@ -501,6 +501,7 @@ function createRateLimiter(options = {}) {
         }
 
         try {
+          if (res.headersSent) return;
           res.setHeader('Retry-After', maxRetryAfter);
           res.status(429).json({
             error: 'rate_limited',
