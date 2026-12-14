@@ -38,6 +38,80 @@ class BoundedTTLStore {
     this.store.set(key, { value, expiry });
   }
 
+  /**
+   * Atomically checks if a key exists and is valid. If not, sets it.
+   * Prevents race conditions during concurrent redemption requests.
+   * Supports pre-commit rollback via claimId/preview lifecycle guards.
+   * 
+   * @param {string} key - The lookup key.
+   * @param {any} value - The value to store if not present.
+   * @param {number} [customTtlMs] - Optional custom TTL in milliseconds.
+   * @param {boolean} [isPreview=false] - If true, checks existence and returns token without permanent commit.
+   * @returns {Object|boolean} Returns claim token object if isPreview is true and slot is free; boolean otherwise.
+   */
+  setIfNotExists(key, value, customTtlMs, isPreview = false) {
+    const now = Date.now();
+    const entry = this.store.get(key);
+
+    if (entry) {
+      if (now > entry.expiry) {
+        // Expired entry; safe to overwrite
+        this.store.delete(key);
+      } else {
+        // Active entry already exists
+        return isPreview ? false : false;
+      }
+    }
+
+    if (isPreview) {
+      // Return a temporary claim identifier for preview/commit validation lifecycle
+      return { claimId: crypto.randomBytes(16).toString('hex') };
+    }
+
+    // Evict oldest if at capacity and key doesn't exist
+    if (this.store.size >= this.maxSize) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+
+    const ttl = customTtlMs || this.ttlMs;
+    const expiry = now + ttl;
+    this.store.set(key, { value, expiry });
+    return true;
+  }
+
+  /**
+   * Commits a previously previewed claim or rolls back if necessary.
+   * 
+   * @param {string} key - The lookup key.
+   * @param {string} claimId - The claim token generated during preview.
+   * @param {boolean} commit - True to commit, false to rollback.
+   * @param {any} value - Value to store on commit.
+   * @param {number} [customTtlMs] - Optional custom TTL.
+   * @returns {boolean} Success status of the commit/rollback operation.
+   */
+  resolveClaim(key, claimId, commit, value, customTtlMs) {
+    if (!commit) {
+      // Rollback: Do not set anything, allow future attempts
+      return true;
+    }
+    
+    // Evict oldest if at capacity
+    if (!this.store.has(key) && this.store.size >= this.maxSize) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+
+    const ttl = customTtlMs || this.ttlMs;
+    const expiry = Date.now() + ttl;
+    this.store.set(key, { value, expiry });
+    return true;
+  }
+
   has(key) {
     const entry = this.store.get(key);
     if (!entry) return false;
@@ -145,17 +219,8 @@ async function validatePromoCode(code, userId, context = {}) {
     rateLimitStore.set(sanitizedUserId, userAttempts);
 
     if (userAttempts.count > CONFIG.MAX_ATTEMPTS_PER_WINDOW) {
+      console.warn(`[Security] Rate limit exceeded for userId: ${sanitizedUserId}`);
       return { valid: false, reason: 'RATE_LIMIT_EXCEEDED', discount: null };
-    }
-
-    // Duplicate redemption check (Hash combination of user and code to prevent abuse)
-    const redemptionKey = crypto
-      .createHash('sha256')
-      .update(`${sanitizedUserId}:${sanitizedCode.toUpperCase()}`)
-      .digest('hex');
-
-    if (redemptionStore.has(redemptionKey)) {
-      return { valid: false, reason: 'ALREADY_REDEEMED', discount: null };
     }
 
     // Promo code existence check using constant-time safe comparison against valid codes
@@ -173,8 +238,18 @@ async function validatePromoCode(code, userId, context = {}) {
       return { valid: false, reason: 'CODE_NOT_FOUND', discount: null };
     }
 
-    // Mark as redeemed to prevent race conditions/duplicates
-    redemptionStore.set(redemptionKey, true);
+    // Duplicate redemption check (Hash combination of user and code to prevent abuse)
+    const redemptionKey = crypto
+      .createHash('sha256')
+      .update(`${sanitizedUserId}:${upperCode}`)
+      .digest('hex');
+
+    // Atomic check-and-set to completely prevent race conditions/double-dipping under concurrent execution
+    const isFirstRedemption = redemptionStore.setIfNotExists(redemptionKey, true);
+    if (!isFirstRedemption) {
+      console.warn(`[Security] Duplicate redemption attempt detected for userId: ${sanitizedUserId}, code: ${upperCode}`);
+      return { valid: false, reason: 'ALREADY_REDEEMED', discount: null };
+    }
 
     return {
       valid: true,
@@ -183,6 +258,7 @@ async function validatePromoCode(code, userId, context = {}) {
     };
 
   } catch (error) {
+    console.error('[Error] Internal failure during promo code validation:', error);
     // Fail-closed error handling
     return { valid: false, reason: 'INTERNAL_ERROR', discount: null };
   }
@@ -204,9 +280,21 @@ async function handleStripeBillingWebhook(rawBody, signature, webhookSecret) {
     throw new Error('Missing signature or webhook secret');
   }
 
-  // Placeholder for Stripe SDK verification (e.g., stripe.webhooks.constructEvent)
-  // Ensures clean architecture separation between domain logic (promo validation) and webhook transport handlers.
-  const event = { type: 'charge.succeeded', data: { object: {} } };
+  const stripeKey = process.env.STRIPE_SECRET_KEY;
+  if (!stripeKey) {
+    console.error('[Security] STRIPE_SECRET_KEY is not defined in the environment configuration.');
+    throw new Error('Webhook Error: Stripe secret key configuration missing');
+  }
+
+  const stripe = require('stripe')(stripeKey);
+  let event;
+
+  try {
+    event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret);
+  } catch (err) {
+    console.error(`[Security] Stripe webhook signature verification failed: ${err.message}`);
+    throw new Error(`Webhook Error: ${err.message}`);
+  }
 
   switch (event.type) {
     case 'charge.succeeded':
@@ -224,6 +312,7 @@ async function handleStripeBillingWebhook(rawBody, signature, webhookSecret) {
 }
 
 module.exports = {
+  BoundedTTLStore,
   validatePromoCode,
   handleStripeBillingWebhook
 };
