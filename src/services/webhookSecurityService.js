@@ -40,6 +40,10 @@ function redactLogData(headers = {}, payload = {}, maxDepth = 10) {
         if (!obj || typeof obj !== 'object' || depth > maxDepth) return;
         for (const k of Object.keys(obj)) {
           if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            // Guard against prototype pollution and dangerous keys
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+              continue;
+            }
             if (sensitivePayloadKeys.includes(k.toLowerCase())) {
               obj[k] = '[REDACTED]';
             } else if (typeof obj[k] === 'object' && obj[k] !== null) {
@@ -213,7 +217,7 @@ class WebhookSecurityService {
     const key = `webhook:idempotency:${idempotencyKey}`;
 
     try {
-      // If store supports eval (Redis clients like ioredis / node-redis), use atomic Lua script
+      // If store supports eval (Redis clients like ioredis / node-redis), use atomic Lua script with redis.call
       if (typeof this.idempotencyStore.eval === 'function') {
         const luaScript = `
           local current = redis.call('get', KEYS[1])
