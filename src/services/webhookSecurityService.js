@@ -21,10 +21,12 @@ function redactLogData(headers = {}, payload = {}, maxDepth = 10) {
 
   const redactedHeaders = {};
   for (const [key, value] of Object.entries(headers)) {
-    if (sensitiveHeaderKeys.has(key.toLowerCase())) {
-      redactedHeaders[key] = '[REDACTED]';
-    } else {
-      redactedHeaders[key] = value;
+    if (Object.prototype.hasOwnProperty.call(headers, key)) {
+      if (sensitiveHeaderKeys.has(key.toLowerCase())) {
+        redactedHeaders[key] = '[REDACTED]';
+      } else {
+        redactedHeaders[key] = value;
+      }
     }
   }
 
@@ -37,10 +39,16 @@ function redactLogData(headers = {}, payload = {}, maxDepth = 10) {
       const redactRecursive = (obj, depth) => {
         if (!obj || typeof obj !== 'object' || depth > maxDepth) return;
         for (const k of Object.keys(obj)) {
-          if (sensitivePayloadKeys.includes(k.toLowerCase())) {
-            obj[k] = '[REDACTED]';
-          } else if (typeof obj[k] === 'object' && obj[k] !== null) {
-            redactRecursive(obj[k], depth + 1);
+          if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            // Guard against prototype pollution and dangerous keys
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+              continue;
+            }
+            if (sensitivePayloadKeys.includes(k.toLowerCase())) {
+              obj[k] = '[REDACTED]';
+            } else if (typeof obj[k] === 'object' && obj[k] !== null) {
+              redactRecursive(obj[k], depth + 1);
+            }
           }
         }
       };
@@ -209,10 +217,10 @@ class WebhookSecurityService {
     const key = `webhook:idempotency:${idempotencyKey}`;
 
     try {
-      // If store supports eval (Redis clients like ioredis / node-redis), use atomic Lua script
+      // If store supports eval (Redis clients like ioredis / node-redis), use atomic Lua script with redis.call
       if (typeof this.idempotencyStore.eval === 'function') {
         const luaScript = `
-          local current = redis.get(KEYS[1])
+          local current = redis.call('get', KEYS[1])
           if current == false or current == nil then
             redis.call('set', KEYS[1], 'PROCESSING', 'EX', ARGV[1])
             return 'ACQUIRED'
@@ -223,12 +231,10 @@ class WebhookSecurityService {
             return current
           end
         `;
-        // Note: some redis clients take keys as array, args as array or variadic arguments
         let res;
         try {
           res = await this.idempotencyStore.eval(luaScript, 1, key, String(ttlSeconds));
         } catch (evalErr) {
-          // Fallback if eval signature differs (e.g. node-redis v4 client.eval(script, { keys, arguments }))
           if (typeof this.idempotencyStore.executeIsolated === 'function' || typeof this.idempotencyStore.sendCommand === 'function') {
             res = await this.idempotencyStore.eval(luaScript, { keys: [key], arguments: [String(ttlSeconds)] });
           } else {
