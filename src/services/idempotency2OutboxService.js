@@ -41,6 +41,21 @@ function sanitizePii(value, seen = new Set()) {
     return value
   }
 
+  if (value instanceof Error) {
+    const errorProps = Object.getOwnPropertyNames(value).reduce((acc, key) => {
+      acc[key] = value[key]
+      return acc
+    }, {})
+
+    return {
+      name: value.name,
+      message: sanitizePii(value.message, seen),
+      stack: value.stack,
+      statusCode: value.statusCode,
+      ...sanitizePii(errorProps, seen)
+    }
+  }
+
   if (seen.has(value)) {
     return '[Circular]'
   }
@@ -83,6 +98,19 @@ function safeTimingCompare(storedHmac, computedHmac) {
   }
 }
 
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') {
+    return undefined
+  }
+  const lowerName = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) {
+      return headers[key]
+    }
+  }
+  return undefined
+}
+
 function createIdempotencyOutboxService({ storageAdapter, cacheAdapter, brokerAdapter, logger, config = {} }) {
   const lockTtlMs = config.lockTtlMs || 30000
   const maxRetries = config.maxRetries || 5
@@ -97,12 +125,13 @@ function createIdempotencyOutboxService({ storageAdapter, cacheAdapter, brokerAd
   }
 
   async function executeWithIdempotency(reqContext, businessLogicFn) {
-    const tenantId = reqContext.tenantId || (reqContext.headers && (reqContext.headers['x-tenant-id'] || reqContext.headers['X-Tenant-ID']))
+    const headers = reqContext.headers || {}
+    const tenantId = reqContext.tenantId || getHeader(headers, 'x-tenant-id')
     if (!tenantId || typeof tenantId !== 'string') {
       throw new ValidationError('Missing or invalid tenant identifier in request context.')
     }
 
-    const idempotencyKey = reqContext.headers && (reqContext.headers['idempotency-key'] || reqContext.headers['Idempotency-Key'])
+    const idempotencyKey = getHeader(headers, 'idempotency-key')
     
     if (!idempotencyKey || typeof idempotencyKey !== 'string' || !UUID_V4_REGEX.test(idempotencyKey)) {
       throw new ValidationError('Invalid or missing Idempotency-Key header. Must be a valid UUID v4.')
