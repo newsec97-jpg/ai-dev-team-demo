@@ -58,12 +58,19 @@ class ConcurrentClaimError extends OutboxError {
   }
 }
 
+class NotFoundError extends OutboxError {
+  constructor(message, details = {}) {
+    super(message, 'NOT_FOUND_ERROR', 404, details);
+  }
+}
+
 const OutboxErrors = Object.freeze({
   OutboxError,
   TransientOutboxError,
   PermanentOutboxError,
   ValidationError,
   ConcurrentClaimError,
+  NotFoundError,
   EventStatus: OutboxEventStatus
 });
 
@@ -287,7 +294,7 @@ const noopMetrics = {
 function createInMemoryOutboxRepository({ clock, idGenerator }) {
   /** @type {Map<string, OutboxEvent>} */
   const store = new Map();
-  // Mutex lock simulation to ensure atomic operations in async event loops
+  // Safe promise-chain mutex queue preventing deadlocks through strict finally chaining
   let mutex = Promise.resolve();
 
   async function withLock(fn) {
@@ -377,7 +384,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
     async markCompleted(id) {
       return withLock(async () => {
         const event = store.get(id);
-        if (!event) return;
+        if (!event) {
+          throw new NotFoundError(`Event with id ${id} not found`);
+        }
         event.status = OutboxEventStatus.COMPLETED;
         event.lockedBy = null;
         event.lockedAt = null;
@@ -389,7 +398,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
     async markFailedAndScheduleRetry(id, workerId, nextAttemptAt, errorMeta) {
       return withLock(async () => {
         const event = store.get(id);
-        if (!event) return;
+        if (!event) {
+          throw new NotFoundError(`Event with id ${id} not found`);
+        }
         if (event.lockedBy && event.lockedBy !== workerId) {
           throw new ConcurrentClaimError(`Event ${id} is locked by another worker`);
         }
@@ -417,7 +428,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
     async moveToDlq(id, errorMeta) {
       return withLock(async () => {
         const event = store.get(id);
-        if (!event) return;
+        if (!event) {
+          throw new NotFoundError(`Event with id ${id} not found`);
+        }
         event.status = OutboxEventStatus.DLQ;
         event.lockedBy = null;
         event.lockedAt = null;
@@ -479,8 +492,11 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
     async replayDlqEvent(id, targetStatus = OutboxEventStatus.PENDING) {
       return withLock(async () => {
         const event = store.get(id);
-        if (!event || event.status !== OutboxEventStatus.DLQ) {
-          throw new ValidationError(`Event ${id} not found in DLQ`);
+        if (!event) {
+          throw new NotFoundError(`Event with id ${id} not found`);
+        }
+        if (event.status !== OutboxEventStatus.DLQ) {
+          throw new ValidationError(`Event ${id} is not in DLQ (status: ${event.status})`);
         }
         event.status = targetStatus;
         event.retryCount = 0;
@@ -501,20 +517,44 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
 function createInMemoryCache() {
   const cache = new Map();
+  // Mutex lock for atomic setnx operations under asynchronous execution
+  let cacheMutex = Promise.resolve();
+
+  async function withCacheLock(fn) {
+    let release;
+    const nextMutex = new Promise((resolve) => {
+      release = resolve;
+    });
+    const prevMutex = cacheMutex;
+    cacheMutex = nextMutex;
+    await prevMutex;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   return {
     async setnx(key, value, ttlMs) {
-      if (cache.has(key)) return false;
-      cache.set(key, value);
-      if (ttlMs) {
-        setTimeout(() => cache.delete(key), ttlMs);
-      }
-      return true;
+      return withCacheLock(async () => {
+        if (cache.has(key)) return false;
+        cache.set(key, value);
+        if (ttlMs) {
+          setTimeout(() => cache.delete(key), ttlMs);
+        }
+        return true;
+      });
     },
     async get(key) {
-      return cache.get(key) || null;
+      return withCacheLock(async () => {
+        return cache.get(key) || null;
+      });
     },
     async del(key) {
-      return cache.delete(key) ? 1 : 0;
+      return withCacheLock(async () => {
+        return cache.delete(key) ? 1 : 0;
+      });
     }
   };
 }
@@ -525,11 +565,16 @@ function createInMemoryRateLimiter({ cache }) {
       const bucketKey = `rl:${key}:${Math.floor(Date.now() / windowMs)}`;
       let count = await cache.get(bucketKey);
       if (count === null) {
-        await cache.setnx(bucketKey, '1', windowMs);
-        return true;
+        const acquired = await cache.setnx(bucketKey, '1', windowMs);
+        if (acquired) return true;
+        // If setnx failed due to a race, retrieve and increment
+        count = await cache.get(bucketKey);
       }
-      const parsed = parseInt(count, 10);
+      const parsed = count !== null ? parseInt(count, 10) : 0;
       if (parsed < limit) {
+        // Simple increment logic for in-memory cache
+        await cache.del(bucketKey);
+        await cache.setnx(bucketKey, String(parsed + 1), windowMs);
         return true;
       }
       return false;
@@ -770,10 +815,3 @@ module.exports = {
   exponentialBackoffWithJitter,
   OutboxErrors
 };
-
-### Client Handoff Summary
-
-1. **Race Condition & CAS Fixed**: Implemented a serialized asynchronous mutex on the in-memory repository adapter (`withLock`), guaranteeing atomic state checks and claim updates (`claimBatch`) under high concurrency and clustered event loops without overlapping race windows.
-2. **Safe Deep Cloning & Type Preservation**: Replaced all instances of `JSON.parse(JSON.stringify(...))` with native `structuredClone()`, correctly preserving custom JavaScript native object types like `Date`, `Map`, `Set`, and custom outbox metadata objects.
-3. **Memory Bloat & Leak Protection**: Added strict bounded array capping (`MAX_ERROR_HISTORY = 10`) on `event.errorHistory` to eliminate unbounded memory growth during prolonged retry storms or backoff exhaustion cycles.
-4. **Information Disclosure Prevention**: Sanitized internal error logging and metadata storage by omitting absolute stack traces in production error history arrays while preserving essential safe operational codes and messages.
