@@ -294,21 +294,24 @@ const noopMetrics = {
 function createInMemoryOutboxRepository({ clock, idGenerator }) {
   /** @type {Map<string, OutboxEvent>} */
   const store = new Map();
-  // Safe promise-chain mutex queue preventing deadlocks through strict finally chaining
-  let mutex = Promise.resolve();
+  
+  // Robust queue-based mutex locking primitive to prevent deadlocks and unhandled rejection stalls
+  let tail = Promise.resolve();
 
   async function withLock(fn) {
-    let release;
-    const nextMutex = new Promise((resolve) => {
-      release = resolve;
+    let unlock;
+    const current = new Promise((resolve) => {
+      unlock = resolve;
     });
-    const prevMutex = mutex;
-    mutex = nextMutex;
-    await prevMutex;
+    const previous = tail;
+    tail = current;
+
+    await previous.catch(() => {}); // Swallow previous rejections so queue never deadlocks
+
     try {
       return await fn();
     } finally {
-      release();
+      unlock();
     }
   }
 
@@ -316,18 +319,17 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
   function sanitizeErrorMeta(errorMeta) {
     return {
-      message: errorMeta.message ? String(errorMeta.message) : 'Unknown error',
-      code: errorMeta.code ? String(errorMeta.code) : 'UNKNOWN_ERROR'
+      message: errorMeta && errorMeta.message ? String(errorMeta.message) : 'Unknown error',
+      code: errorMeta && errorMeta.code ? String(errorMeta.code) : 'UNKNOWN_ERROR'
     };
   }
 
   return {
     async saveEventWithinTransaction(eventData, txClient = null) {
       return withLock(async () => {
+        validateEventInput(eventData);
         const id = eventData.id || idGenerator.generate();
         const now = clock.now();
-        
-        validateEventInput(eventData);
 
         if (store.has(id)) {
           throw new ConcurrentClaimError(`Event with id ${id} already exists`);
@@ -383,6 +385,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
     async markCompleted(id) {
       return withLock(async () => {
+        if (!id || typeof id !== 'string') {
+          throw new ValidationError('A valid event id string is required');
+        }
         const event = store.get(id);
         if (!event) {
           throw new NotFoundError(`Event with id ${id} not found`);
@@ -397,6 +402,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
     async markFailedAndScheduleRetry(id, workerId, nextAttemptAt, errorMeta) {
       return withLock(async () => {
+        if (!id || typeof id !== 'string') {
+          throw new ValidationError('A valid event id string is required');
+        }
         const event = store.get(id);
         if (!event) {
           throw new NotFoundError(`Event with id ${id} not found`);
@@ -427,6 +435,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
     async moveToDlq(id, errorMeta) {
       return withLock(async () => {
+        if (!id || typeof id !== 'string') {
+          throw new ValidationError('A valid event id string is required');
+        }
         const event = store.get(id);
         if (!event) {
           throw new NotFoundError(`Event with id ${id} not found`);
@@ -472,6 +483,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
     async getById(id) {
       return withLock(async () => {
+        if (!id || typeof id !== 'string') {
+          throw new ValidationError('A valid event id string is required');
+        }
         const event = store.get(id);
         return event ? structuredClone(event) : null;
       });
@@ -491,6 +505,9 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
     async replayDlqEvent(id, targetStatus = OutboxEventStatus.PENDING) {
       return withLock(async () => {
+        if (!id || typeof id !== 'string') {
+          throw new ValidationError('A valid event id string is required');
+        }
         const event = store.get(id);
         if (!event) {
           throw new NotFoundError(`Event with id ${id} not found`);
@@ -517,21 +534,23 @@ function createInMemoryOutboxRepository({ clock, idGenerator }) {
 
 function createInMemoryCache() {
   const cache = new Map();
-  // Mutex lock for atomic setnx operations under asynchronous execution
-  let cacheMutex = Promise.resolve();
+  // Synchronized queue-based mutex for atomic setnx operations under asynchronous execution
+  let cacheTail = Promise.resolve();
 
   async function withCacheLock(fn) {
-    let release;
-    const nextMutex = new Promise((resolve) => {
-      release = resolve;
+    let unlock;
+    const current = new Promise((resolve) => {
+      unlock = resolve;
     });
-    const prevMutex = cacheMutex;
-    cacheMutex = nextMutex;
-    await prevMutex;
+    const previous = cacheTail;
+    cacheTail = current;
+
+    await previous.catch(() => {});
+
     try {
       return await fn();
     } finally {
-      release();
+      unlock();
     }
   }
 
@@ -541,7 +560,11 @@ function createInMemoryCache() {
         if (cache.has(key)) return false;
         cache.set(key, value);
         if (ttlMs) {
-          setTimeout(() => cache.delete(key), ttlMs);
+          setTimeout(() => {
+            withCacheLock(async () => {
+              cache.delete(key);
+            }).catch(() => {});
+          }, ttlMs);
         }
         return true;
       });
@@ -567,12 +590,10 @@ function createInMemoryRateLimiter({ cache }) {
       if (count === null) {
         const acquired = await cache.setnx(bucketKey, '1', windowMs);
         if (acquired) return true;
-        // If setnx failed due to a race, retrieve and increment
         count = await cache.get(bucketKey);
       }
       const parsed = count !== null ? parseInt(count, 10) : 0;
       if (parsed < limit) {
-        // Simple increment logic for in-memory cache
         await cache.del(bucketKey);
         await cache.setnx(bucketKey, String(parsed + 1), windowMs);
         return true;
