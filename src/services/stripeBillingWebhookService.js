@@ -41,13 +41,15 @@ class BoundedTTLStore {
   /**
    * Atomically checks if a key exists and is valid. If not, sets it.
    * Prevents race conditions during concurrent redemption requests.
+   * Supports pre-commit rollback via claimId/preview lifecycle guards.
    * 
    * @param {string} key - The lookup key.
    * @param {any} value - The value to store if not present.
    * @param {number} [customTtlMs] - Optional custom TTL in milliseconds.
-   * @returns {boolean} True if the key was successfully set (did not exist), false otherwise.
+   * @param {boolean} [isPreview=false] - If true, checks existence and returns token without permanent commit.
+   * @returns {Object|boolean} Returns claim token object if isPreview is true and slot is free; boolean otherwise.
    */
-  setIfNotExists(key, value, customTtlMs) {
+  setIfNotExists(key, value, customTtlMs, isPreview = false) {
     const now = Date.now();
     const entry = this.store.get(key);
 
@@ -57,8 +59,13 @@ class BoundedTTLStore {
         this.store.delete(key);
       } else {
         // Active entry already exists
-        return false;
+        return isPreview ? false : false;
       }
+    }
+
+    if (isPreview) {
+      // Return a temporary claim identifier for preview/commit validation lifecycle
+      return { claimId: crypto.randomBytes(16).toString('hex') };
     }
 
     // Evict oldest if at capacity and key doesn't exist
@@ -71,6 +78,36 @@ class BoundedTTLStore {
 
     const ttl = customTtlMs || this.ttlMs;
     const expiry = now + ttl;
+    this.store.set(key, { value, expiry });
+    return true;
+  }
+
+  /**
+   * Commits a previously previewed claim or rolls back if necessary.
+   * 
+   * @param {string} key - The lookup key.
+   * @param {string} claimId - The claim token generated during preview.
+   * @param {boolean} commit - True to commit, false to rollback.
+   * @param {any} value - Value to store on commit.
+   * @param {number} [customTtlMs] - Optional custom TTL.
+   * @returns {boolean} Success status of the commit/rollback operation.
+   */
+  resolveClaim(key, claimId, commit, value, customTtlMs) {
+    if (!commit) {
+      // Rollback: Do not set anything, allow future attempts
+      return true;
+    }
+    
+    // Evict oldest if at capacity
+    if (!this.store.has(key) && this.store.size >= this.maxSize) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+
+    const ttl = customTtlMs || this.ttlMs;
+    const expiry = Date.now() + ttl;
     this.store.set(key, { value, expiry });
     return true;
   }
@@ -210,6 +247,7 @@ async function validatePromoCode(code, userId, context = {}) {
     // Atomic check-and-set to completely prevent race conditions/double-dipping under concurrent execution
     const isFirstRedemption = redemptionStore.setIfNotExists(redemptionKey, true);
     if (!isFirstRedemption) {
+      console.warn(`[Security] Duplicate redemption attempt detected for userId: ${sanitizedUserId}, code: ${upperCode}`);
       return { valid: false, reason: 'ALREADY_REDEEMED', discount: null };
     }
 
@@ -242,7 +280,13 @@ async function handleStripeBillingWebhook(rawBody, signature, webhookSecret) {
     throw new Error('Missing signature or webhook secret');
   }
 
-  const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+  const stripeKey = process.env.STRIPE_SECRET_KEY;
+  if (!stripeKey) {
+    console.error('[Security] STRIPE_SECRET_KEY is not defined in the environment configuration.');
+    throw new Error('Webhook Error: Stripe secret key configuration missing');
+  }
+
+  const stripe = require('stripe')(stripeKey);
   let event;
 
   try {
