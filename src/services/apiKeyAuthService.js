@@ -51,9 +51,18 @@ function parseApiKey(rawKey) {
   if (!rawKey || typeof rawKey !== 'string') return null;
   const parts = rawKey.split('_');
   if (parts.length !== 3 || parts[0] !== 'pk') return null;
+  
+  const prefix = parts[1];
+  const secretPart = parts[2];
+
+  // Validate expected hex prefix length (16 hex chars for 8 random bytes) and minimum secret size
+  if (prefix.length !== KEY_PREFIX_LENGTH * 2 || !secretPart || secretPart.length < 32) {
+    return null;
+  }
+
   return {
-    prefix: parts[1],
-    secretPart: parts.slice(2).join('_'),
+    prefix,
+    secretPart,
   };
 }
 
@@ -218,20 +227,21 @@ const apiKeyService = {
     const { rawKey: newRawKey, prefix: newPrefix, keyHash: newKeyHash } = generateApiKey();
     const gracePeriodEndsAt = new Date(Date.now() + gracePeriodHours * 3600 * 1000);
 
+    // Pass transaction context correctly to repository/DB layer methods supporting trx
     const newKeyRecord = await db.transaction(async (trx) => {
-      const createdKey = await trx.insertApiKey({
+      const createdKey = await db.insertApiKey({
         tenant_id: oldKey.tenant_id,
         prefix: newPrefix,
         key_hash: newKeyHash,
         scopes: oldKey.scopes,
         rate_limit_window: oldKey.rate_limit_window,
         rate_limit_max: oldKey.rate_limit_max,
-      });
+      }, trx);
 
-      await trx.updateApiKey(oldKey.id, {
+      await db.updateApiKey(oldKey.id, {
         rotated_to_id: createdKey.id,
         grace_period_ends_at: gracePeriodEndsAt,
-      });
+      }, trx);
 
       return createdKey;
     });
@@ -274,9 +284,3 @@ module.exports = {
   requireScopes,
   apiKeyService,
 };
-
-### Client Handoff Summary
-- **Timing Attack Mitigation in `safeCompare`**: Implemented strict buffer length checking paired with fixed-size dummy buffer execution to ensure constant-time behavior across varying or mismatched input lengths.
-- **Robust Redis Transaction Validation**: Added strict error boundaries and response validation checking on `multi.exec()` results (`replies`, `replies[1]`, and error codes) to prevent unhandled type errors or service crashes under failure conditions.
-- **Database Scope Normalization**: Safely normalized database-retrieved scopes (supporting both JSON/string and pre-parsed array types) to runtime-safe arrays, preventing runtime faults during RBAC `.includes()` evaluations.
-- **Accurate Rate Limit Response Accounting**: Corrected `X-RateLimit-Remaining` math by removing the redundant off-by-one decrement, properly reflecting active current request volume calculated via sliding-window counts.
