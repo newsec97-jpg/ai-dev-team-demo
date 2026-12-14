@@ -55,8 +55,8 @@ function parseApiKey(rawKey) {
   const prefix = parts[1];
   const secretPart = parts[2];
 
-  // Validate expected hex prefix length (16 hex chars for 8 random bytes) and minimum secret size
-  if (prefix.length !== KEY_PREFIX_LENGTH * 2 || !secretPart || secretPart.length < 32) {
+  // Validate expected hex prefix length (16 hex chars for 8 random bytes) and exact/minimum secret size
+  if (prefix.length !== KEY_PREFIX_LENGTH * 2 || !secretPart || secretPart.length < 40) {
     return null;
   }
 
@@ -227,7 +227,7 @@ const apiKeyService = {
     const { rawKey: newRawKey, prefix: newPrefix, keyHash: newKeyHash } = generateApiKey();
     const gracePeriodEndsAt = new Date(Date.now() + gracePeriodHours * 3600 * 1000);
 
-    // Pass transaction context correctly to repository/DB layer methods supporting trx
+    // Pass the transaction context (trx) as an argument to repository methods rather than calling methods on trx
     const newKeyRecord = await db.transaction(async (trx) => {
       const createdKey = await db.insertApiKey({
         tenant_id: oldKey.tenant_id,
