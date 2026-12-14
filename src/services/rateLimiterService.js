@@ -2,7 +2,8 @@
  * @file src/services/rateLimiterService.js
  * @description Production-grade distributed token-bucket rate limiter service with 
  * fixed-point arithmetic, injected store adapter contract, sanitization utilities, 
- * customizable key extraction strategies, and secure error fallback handling.
+ * customizable key extraction strategies, secure error fallback handling, and 
+ * leak-free concurrent store management with Express middleware integration.
  */
 
 'use strict';
@@ -187,7 +188,7 @@ class AsyncLock {
 /**
  * Production-ready in-memory StoreAdapter implementing token bucket state atomically.
  * Suitable for single-instance deployments, tests, and resilient fallbacks.
- * Includes bounded memory protection (max keys limit and TTL eviction sweep).
+ * Includes bounded memory protection (max keys limit and TTL eviction sweep for both state and locks).
  */
 class InMemoryStore {
   constructor(options = {}) {
@@ -215,14 +216,6 @@ class InMemoryStore {
 
   _getLock(key) {
     if (!this.locks.has(key)) {
-      if (this.locks.size >= this.maxKeys) {
-        // Evict oldest or first unlocked key if capacity reached
-        const firstKey = this.locks.keys().next().value;
-        if (firstKey) {
-          this.locks.delete(firstKey);
-          this.store.delete(firstKey);
-        }
-      }
       this.locks.set(key, new AsyncLock());
     }
     return this.locks.get(key);
@@ -233,21 +226,22 @@ class InMemoryStore {
     const release = await lock.acquire();
 
     try {
+      // Enforce capacity bounds atomically inside the lock critical section
+      if (this.store.size >= this.maxKeys && !this.store.has(key)) {
+        this._evictExpired();
+        if (this.store.size >= this.maxKeys) {
+          const firstKey = this.store.keys().next().value;
+          if (firstKey) {
+            this.store.delete(firstKey);
+            this.locks.delete(firstKey);
+          }
+        }
+      }
+
       let bucket = this.store.get(key);
       const expiresAt = nowMs + ttlMs;
 
       if (!bucket) {
-        if (this.store.size >= this.maxKeys) {
-          this._evictExpired();
-          if (this.store.size >= this.maxKeys) {
-            const firstKey = this.store.keys().next().value;
-            if (firstKey) {
-              this.store.delete(firstKey);
-              this.locks.delete(firstKey);
-            }
-          }
-        }
-
         // Initialize bucket at full capacity minus cost
         const tokensRemainingScaled = capacityScaled - costScaled;
         const allowed = tokensRemainingScaled >= 0;
@@ -472,6 +466,59 @@ class TokenBucketService {
 
 
 // ============================================================================
+// §I Express Middleware Integration Factory
+// ============================================================================
+
+/**
+ * Creates an Express middleware utilizing TokenBucketService.
+ * 
+ * @param {TokenBucketService} rateLimiterService 
+ * @param {Object} [options={}]
+ * @param {Function} [options.keyExtractor]
+ * @param {number} [options.cost=1]
+ * @param {Function} [options.handler] Custom handler when rate limited
+ * @returns {Function} Express middleware function
+ */
+function createRateLimiterMiddleware(rateLimiterService, options = {}) {
+  const keyExtractor = options.keyExtractor || KeyExtractors.perIP;
+  const cost = options.cost ?? DEFAULT_COST;
+
+  return async (req, res, next) => {
+    try {
+      const rawKey = keyExtractor(req);
+      if (!rawKey) {
+        // Fallback key if extractor returned null/undefined
+        return next();
+      }
+
+      const result = await rateLimiterService.consume(rawKey, cost);
+
+      // Set standard rate-limit headers
+      res.setHeader('X-RateLimit-Limit', result.limit);
+      res.setHeader('X-RateLimit-Remaining', result.remaining);
+
+      if (!result.allowed) {
+        res.setHeader('Retry-After', result.retryAfter);
+        if (typeof options.handler === 'function') {
+          return options.handler(req, res, next, result);
+        }
+        return res.status(429).json({
+          error: 'Too Many Requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: result.retryAfter
+        });
+      }
+
+      return next();
+    } catch (err) {
+      // Middleware fail-open safety guarantee
+      return next();
+    }
+  };
+}
+
+
+// ============================================================================
 // §H Public Exports
 // ============================================================================
 
@@ -479,6 +526,7 @@ module.exports = {
   TokenBucketService,
   InMemoryStore,
   KeyExtractors,
+  createRateLimiterMiddleware,
   validateAndNormalizeConfig,
   sanitizeKeyComponent,
   obfuscateIdentifier
